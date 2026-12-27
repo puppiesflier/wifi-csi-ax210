@@ -8,9 +8,9 @@
 |---|---|
 | `cv_csi/` | 核心训练/评估脚本（数据加载、AX210 encoder、回归、模板路线 v9、跨场次诊断、实时能量版等） |
 | `doc/` | 数据、实验与部署文档 |
-| `upstream/` | WiFlow 官方代码（参考/迁移来源，不含权重） |
+| `upstream/` | WiFlow 官方代码（参考/迁移来源；未入库，可单独 clone） |
 | `wiflow-esp32/` | ESP32 采集固件源码与 host 端脚本（数据/训练输出未入库） |
-| `deploy_action/` | 动作分类与部署脚本（权重未入库） |
+| `deploy_action/` | 早期 ESP32 实时动作识别部署包（3×ESP32 串口 → 240 维 CSI → 13 类动作 + HTTP 服务），独立于 AX210 主线（权重未入库） |
 | `wiflow-repro-kit/`, `wiflow-demo/`, `esp32-analysis/`, `采集交接包/` | 复现工具包、可视化与采集工具 |
 | `cv_csi/test/` 等数据目录 | **未入库**（数据、权重、结果、视频均通过 .gitignore 排除） |
 
