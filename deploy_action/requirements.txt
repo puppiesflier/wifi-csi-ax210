@@ -1,0 +1,5 @@
+# ESP32 动作识别实时推理依赖
+torch>=2.0
+numpy>=1.21
+pyserial>=3.5
+flask>=2.2

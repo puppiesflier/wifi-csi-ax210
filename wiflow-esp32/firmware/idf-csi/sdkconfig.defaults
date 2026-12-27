@@ -1,0 +1,54 @@
+﻿# 目标芯片必须锁死为 esp32s3。
+#
+# Why: ESP-IDF 在没有明确指定 target 时会默认用 esp32
+# (tools/cmake/targets.cmake 里 `set(env_idf_target esp32)` 那条分支)。
+# 这样编出来的 bin 刷到 S3 上根本跑不起来 -- 表现为"烧录成功但板子无反应"，
+# 排查方向会被带偏很久。交接包原文没锁 target，是交接包的一个坑。
+#
+# 这里必须是 "esp32s3" 的形式(带引号、单行)，CMake 靠正则
+# `^CONFIG_IDF_TARGET="[^"]+"$` 从 sdkconfig.defaults 里认它。
+CONFIG_IDF_TARGET="esp32s3"
+
+CONFIG_ESP_WIFI_CSI_ENABLED=y
+
+# Flash 参数对齐交接包 README 里的 esptool 命令
+# (--flash-mode dio --flash-freq 80m --flash-size 2MB)。
+# 不显式写的话 IDF 默认是 40m，和 README 那条命令不一致 --
+# 两边不一致时手烧和 idf.py flash 的结果可能不同。
+CONFIG_ESPTOOLPY_FLASHMODE_DIO=y
+CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
+CONFIG_ESPTOOLPY_FLASHSIZE_2MB=y
+
+# Console 通道：保持 ESP-IDF 对 ESP32-S3 的默认值(UART0 主 + USB Serial/JTAG 次)。
+#
+# Why 不改成 USB 独占：作者在 Linux 上读的是 /dev/ttyACM0，也就是 ESP32-S3 的
+# 原生 USB 口(USB Serial/JTAG)。ESP-IDF 的 console_write() 会把 stdout 扇出到
+# 主/次两个通道 (components/esp_stdio/stdio_vfs.c)，所以次通道同样能收到
+# 每一行 CSI 数据。Windows 上这个原生 USB 口同样会枚举成一个带 vid/pid 的
+# COM 口 —— 采集脚本正是靠这个特征把它和蓝牙虚拟串口区分开。
+#
+# 另外 UART0 那一份不会拖垮采集：UART 的 TX FIFO 只要没有流控就一直在移位
+# 输出，跟有没有人读无关；固件也把 UART0 提到了 921600 波特以跟上帧率。
+CONFIG_ESP_CONSOLE_UART_DEFAULT=y
+CONFIG_ESP_CONSOLE_SECONDARY_USB_SERIAL_JTAG=y
+
+# 关掉蓝牙。
+#
+# Why: 本固件只用 WiFi CSI，完全用不到蓝牙。但 ESP-IDF 默认启用 Bluedroid，
+# 而 Bluedroid / bt 是**纯 C++** 组件，编译极慢 —— 实测单个 .cpp 要 200~320 秒
+# (对比同批的 .c 文件只要 1.7 秒)。全量 1145 个目标里 bt + nvs_flash +
+# mbedtls 的 C++ 部分占了很大一块，关掉蓝牙能显著缩短编译时间。
+#
+# 关掉不会影响 CSI：WiFi 和蓝牙在 ESP32-S3 上是两套独立的射频共存机制。
+CONFIG_BT_ENABLED=n
+
+# 关掉 HTTPS OTA / mbedtls 证书包 —— 我们不做网络下载，省掉一大块 mbedtls。
+# 保留 mbedtls 本身(底层 TLS 栈被 esp-tls 依赖)。
+CONFIG_ESP_HTTPS_OTA_DISABLE_LIBCURL=y
+CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=n
+
+# 关掉 Secure Boot / Flash Encryption —— 毕设实验不需要，
+# 能省掉 bootloader 里的加密相关编译。
+CONFIG_SECURE_BOOT=n
+CONFIG_SECURE_FLASH_ENC_ENABLED=n
+

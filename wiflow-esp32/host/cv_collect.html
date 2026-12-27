@@ -1,0 +1,914 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CSI + 姿态同步采集</title>
+<style>
+  :root{
+    color-scheme:light;
+    --bg:#f4f3f0; --card:#fff; --bd:#dcdad4; --tx:#0b0b0b; --tx2:#52514e;
+    --muted:#86847d; --blue:#2a78d6; --orange:#eb6834; --green:#1baf7a; --red:#d32f2f;
+  }
+  @media (prefers-color-scheme:dark){
+    :root:not([data-theme="light"]){
+      color-scheme:dark; --bg:#131312; --card:#1a1a19; --bd:#3a3a37;
+      --tx:#f0efec; --tx2:#c3c2b7; --muted:#8f8e86;
+      --blue:#3987e5; --orange:#d95926; --green:#199e70; --red:#ff6b6b;
+    }
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--tx);
+       font:16px/1.5 -apple-system,"Segoe UI","Noto Sans CJK SC",sans-serif}
+  .wrap{max-width:1000px;margin:0 auto;padding:24px 18px 56px}
+  header{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap;margin-bottom:14px}
+  h1{font-size:20px;margin:0;font-weight:650}
+  .sub{color:var(--tx2);font-size:13px}
+
+  .card{background:var(--card);border:1px solid var(--bd);border-radius:12px;
+        padding:14px;margin-bottom:16px}
+  .card h2{font-size:12.5px;font-weight:600;margin:0 0 10px;color:var(--tx2);
+           text-transform:uppercase;letter-spacing:.05em}
+
+  .stage{display:grid;grid-template-columns:1fr 300px;gap:16px;align-items:start}
+  @media (max-width:820px){ .stage{grid-template-columns:1fr} }
+
+  .view{position:relative;background:#000;border-radius:10px;overflow:hidden;
+        aspect-ratio:4/3;display:flex;align-items:center;justify-content:center}
+  /* A phone held vertically streams 9:16. Forcing that into a 4/3 box
+     letterboxes it down to a sliver, so the box follows the stream instead. */
+  .view.portrait{aspect-ratio:9/16;max-height:72vh;margin:0 auto}
+  .view video{width:100%;height:100%;object-fit:contain;display:none}
+  /* The overlay is positioned by layoutOverlay() onto the exact contain-fit
+     rect of the video, so it must NOT be stretched to the container. */
+  .view canvas{position:absolute;left:0;top:0;pointer-events:none}
+  .view .placeholder{color:#8a8a86;font-size:14px;text-align:center;padding:20px}
+
+  .panel{display:flex;flex-direction:column;gap:12px}
+  .pill{display:flex;justify-content:space-between;font-size:13px;padding:6px 0;
+        border-bottom:1px solid var(--bd)}
+  .pill:last-child{border-bottom:none}
+  .pill span:last-child{font-variant-numeric:tabular-nums;font-weight:600}
+
+  button{padding:14px 20px;font-size:16px;font-weight:650;border-radius:10px;
+         border:none;cursor:pointer;width:100%}
+  #recBtn{background:var(--green);color:#fff}
+  #recBtn.on{background:var(--red)}
+  button:disabled{opacity:.5;cursor:default}
+
+  canvas.trace{display:block;width:100%;height:120px;border-radius:6px;background:var(--bg)}
+  .msg{font-size:13px;color:var(--tx2);margin-top:9px;min-height:20px}
+  .msg b{color:var(--tx)}
+  .warn{color:var(--red);font-weight:600}
+  .good{color:var(--green);font-weight:600}
+
+  table{width:100%;border-collapse:collapse;background:var(--card);
+        border:1px solid var(--bd);border-radius:12px;overflow:hidden}
+  th,td{padding:9px 13px;text-align:left;font-size:13.5px;border-bottom:1px solid var(--bd)}
+  th{color:var(--muted);font-size:12px;font-weight:500;text-transform:uppercase}
+  tr:last-child td{border-bottom:none}
+  td.num{text-align:right;font-variant-numeric:tabular-nums;font-weight:600}
+  .err{color:var(--red)}
+
+  /* Phone layout.
+     These overrides live at the END of the stylesheet on purpose: the rules
+     above are equally specific, so a media query placed earlier would be
+     overridden by the later plain rule and silently do nothing.
+
+     The camera view goes on top and the status panel below; the buttons
+     stay full width with a thumb-sized tap target. */
+  @media (max-width:820px){
+    .wrap{padding:14px 12px 40px}
+    h1{font-size:18px}
+    .view.portrait{max-height:56vh}
+    button{padding:16px 20px;font-size:17px}
+    .panel{gap:10px}
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>CSI + 姿态同步采集</h1>
+    <span class="sub">3 板 · 64 子载波 · 15 关键点</span>
+  </header>
+
+  <div class="stage">
+    <div class="card" style="margin:0">
+      <h2>摄像头</h2>
+      <div class="view" id="view">
+        <video id="vid" playsinline muted></video>
+        <canvas id="overlay"></canvas>
+        <div class="placeholder" id="ph">
+          点击下方按钮开启摄像头<br>
+          <span style="font-size:12px">首次会请求权限</span>
+        </div>
+      </div>
+      <div class="msg" id="camMsg"></div>
+    </div>
+
+    <div class="panel">
+      <div class="card" style="margin:0">
+        <h2>状态</h2>
+        <div class="pill"><span>摄像头</span><span id="sCam">未开启</span></div>
+        <div class="pill"><span>姿态推理</span><span id="sPose">—</span></div>
+        <div class="pill"><span>标定系数</span><span id="sCalib">—</span></div>
+        <div class="pill"><span>上身可见度</span><span id="sVisUp">—</span></div>
+        <div class="pill"><span>腿部可见度</span><span id="sVisDown">—</span></div>
+        <div class="pill"><span>时钟偏移</span><span id="sClock">—</span></div>
+        <div class="pill"><span>对齐残差</span><span id="sSkew">—</span></div>
+        <div class="pill"><span>录制约</span><span id="sElapsed">0.0 s</span></div>
+        <div class="pill"><span>姿态采样</span><span id="sSamples">0</span></div>
+      </div>
+
+      <button id="camBtn">开启摄像头</button>
+      <button id="recBtn" disabled>开始采集</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>实时运动能量</h2>
+    <canvas class="trace" id="trace"></canvas>
+    <div class="msg" id="msg">做动作时这条线应明显抬升；几乎不动说明你不在信号路径上。</div>
+  </div>
+
+  <div class="card" id="boardsCard">
+    <h2>板子</h2>
+    <table>
+      <thead><tr><th>端口</th><th>状态</th><th style="text-align:right">帧率</th>
+        <th style="text-align:right">RSSI</th><th style="text-align:right">累计帧</th></tr></thead>
+      <tbody id="boards"><tr><td colspan="5" style="color:var(--muted)">等待…</td></tr></tbody>
+    </table>
+  </div>
+
+  <div class="card" id="resultCard" style="display:none">
+    <h2>上次结果</h2>
+    <table><tbody id="result"></tbody></table>
+  </div>
+</div>
+
+<script type="module">
+// MediaPipe 的 JS 模块必须**动态 import**: 静态 import 一旦失败,
+// 整个 module 都不会执行, 连按钮事件都绑不上 (表现为"点不动")。
+// 这里按 CDN_BASES 顺序尝试, 第一个可用的生效。
+let FilesetResolver = null, PoseLandmarker = null;
+
+const $ = id => document.getElementById(id);
+
+const MODEL_URL =
+  "https://storage.googleapis.com/mediapipe-models/pose_landmarker/" +
+  "pose_landmarker_lite/float16/1/pose_landmarker_lite.task";
+
+// BODY_25 first 15 slots, matching repo/visualization/pose_viz.py.
+// MediaPipe Pose gives 33 landmarks; indices below pick the ones that map.
+const MP = {
+  nose: 0,
+  lSh: 11, rSh: 12, lEl: 13, rEl: 14, lWr: 15, rWr: 16,
+  lHip: 23, rHip: 24, lKn: 25, rKn: 26, lAn: 27, rAn: 28,
+};
+
+const SKELETON = [
+  [0,1],[1,2],[2,3],[3,4],[1,5],[5,6],[6,7],
+  [1,8],[8,9],[9,10],[10,11],[8,12],[12,13],[13,14],
+];
+
+// Coordinate normalization, and why it is done this way:
+//
+// Upstream stores keypoints as `pixel / 1000` from a fixed camera, so the
+// subject lands in roughly x,y in [0.1, 0.5] with torso distance (kp2<->kp12)
+// around 0.218. PCK divides by that torso distance, and MPJPE is in absolute
+// units, so both the scale and the torso size matter.
+//
+// We cannot reproduce "pixels". Two tempting shortcuts are both wrong:
+//   * stretching each frame to fill a fixed band -> the skeleton gets
+//     distorted by the camera's aspect ratio;
+//   * rescaling every frame so the person always fills the band -> that
+//     erases exactly the scale change a raised arm or a squat produces,
+//     which is part of the pose signal.
+//
+// So: convert to aspect-preserving normalized coords (long side = 1), then
+// apply ONE affine scale for the whole session, calibrated so the median
+// torso distance matches the official 0.218. Fixed for the session means
+// pose-driven size changes survive, while the absolute scale is comparable
+// to the official dataset regardless of which camera was used.
+const TARGET_TORSO = 0.218;   // official median, measured over 20 files
+const TARGET_CENTER = 0.30;   // official hip centre (x,y range 0.10..0.50)
+
+let calibScale = 1;
+let calibOffset = [0.5, 0.5];
+let calibrated = false;
+let calibBuf = [];
+const CALIB_FRAMES = 30;
+const CALIB_MAX = 150;   // ~5 s at 30 fps; rolling, so re-framing is picked up
+// rolling visibility per keypoint, so the pre-flight check reasons about
+// recent frames rather than one lucky pose
+let visRoll = new Array(15).fill(0);
+const VIS_ALPHA = 0.08;
+
+// Camera framing guard.
+//
+// DISABLED per user request: the leg check blocked recording while the
+// operator could not get the feet into frame (a 16:9 laptop camera at desk
+// distance simply cannot see ankles). Blocking was worse than warning --
+// upper-body-only data is still useful for arm/torso study, and the server
+// records the leg visibility in every saved file so it stays honest.
+//
+// Set CHECK_LEGS = true to restore the hard block. The readout in the status
+// panel stays either way, so framing problems remain visible.
+const CHECK_LEGS = false;
+const LEG_KP = [9, 10, 11, 12, 13, 14];
+const ARM_KP = [4, 7];
+
+function noteVisibility(kp) {
+  for (let i = 0; i < 15; i++) {
+    visRoll[i] += (kp[i][2] - visRoll[i]) * VIS_ALPHA;
+  }
+}
+
+function bodyCoverage() {
+  const legs = LEG_KP.map(i => visRoll[i]);
+  const arms = ARM_KP.map(i => visRoll[i]);
+  const minLeg = Math.min(...legs);
+  const meanLeg = legs.reduce((a, b) => a + b, 0) / legs.length;
+  const meanArm = arms.reduce((a, b) => a + b, 0) / arms.length;
+
+  if (CHECK_LEGS && meanLeg < 0.4) {
+    return {ok: false, why: '腿没拍到（髋/膝/踝可见度 ' +
+      (meanLeg * 100).toFixed(0) + '%）。退远一点，或用竖屏，'
+      + '让脚也进画面。'};
+  }
+  if (CHECK_LEGS && minLeg < 0.2) {
+    return {ok: false, why: '有条腿被挡住或出画（最低可见度 ' +
+      (minLeg * 100).toFixed(0) + '%）。调整站位让双腿都露出来。'};
+  }
+  if (CHECK_LEGS && meanArm < 0.4) {
+    return {ok: false, why: '手腕看不清（可见度 ' +
+      (meanArm * 100).toFixed(0) + '%）。手不要贴身体，稍微离开一点。'};
+  }
+  return {ok: true, why: ''};
+}
+
+// raw: aspect-preserving normalized coords, long side spans [0,1]
+function toBody25Raw(lm, W, H) {
+  const long = Math.max(W, H) || 1;
+  const conv = (i) => {
+    const p = lm[i];
+    return [p.x * W / long, p.y * H / long, p.visibility ?? 0];
+  };
+  const mid = (a, b) => {
+    const pa = lm[a], pb = lm[b];
+    return [(pa.x + pb.x) / 2 * W / long, (pa.y + pb.y) / 2 * H / long,
+            Math.min(pa.visibility ?? 0, pb.visibility ?? 0)];
+  };
+
+  const out = new Array(15);
+  out[0] = conv(MP.nose);
+  out[1] = mid(MP.lSh, MP.rSh);      // Neck
+  out[2] = conv(MP.rSh);             // RShoulder
+  out[3] = conv(MP.rEl);             // RElbow
+  out[4] = conv(MP.rWr);             // RWrist
+  out[5] = conv(MP.lSh);             // LShoulder
+  out[6] = conv(MP.lEl);             // LElbow
+  out[7] = conv(MP.lWr);             // LWrist
+  out[8] = mid(MP.lHip, MP.rHip);    // MidHip
+  out[9] = conv(MP.rHip);            // RHip
+  out[10] = conv(MP.rKn);            // RKnee
+  out[11] = conv(MP.rAn);            // RAnkle
+  out[12] = conv(MP.lHip);           // LHip
+  out[13] = conv(MP.lKn);            // LKnee
+  out[14] = conv(MP.lAn);            // LAnkle
+  return out;
+}
+
+function torsoOf(kp) {
+  return Math.hypot(kp[2][0] - kp[12][0], kp[2][1] - kp[12][1]);
+}
+
+// Apply the session-wide scale so the official torso size is reproduced.
+// The offset centres the skeleton in the official band rather than pinning
+// it to a corner.
+function applyCalib(raw) {
+  return raw.map(p => [
+    TARGET_CENTER + (p[0] - calibOffset[0]) * calibScale,
+    TARGET_CENTER + (p[1] - calibOffset[1]) * calibScale,
+    p[2],
+  ]);
+}
+
+function calibrate(raw) {
+  const t = torsoOf(raw);
+  if (t > 1e-4) {
+    calibBuf.push(t);
+    // cap the buffer so camera position changes are reflected within a few
+    // seconds rather than being averaged with the whole session history
+    if (calibBuf.length > CALIB_MAX) calibBuf.shift();
+  }
+  if (calibBuf.length < CALIB_FRAMES) return false;
+
+  const med = [...calibBuf].sort((a, b) => a - b)[calibBuf.length >> 1];
+  if (med <= 1e-4) return false;
+
+  // One scale for the session: maps the observed torso onto the official
+  // median, so absolute distances stay comparable. Recomputed on a rolling
+  // window while idle, frozen during recording.
+  calibScale = TARGET_TORSO / med;
+
+  // Anchor at the geometric centre of the frame, NOT at where the person
+  // happened to stand during calibration.
+  //
+  // Anchoring on the first N frames' hip position looked reasonable and was
+  // wrong: measured on a real capture, the subject walked while recording, so
+  // the anchor pinned the skeleton to a spot they later left. Body centre
+  // drifted 0.58 in y, feet ended up above the head, and 44% of keypoints
+  // fell outside the official band. The frame centre never moves, so the
+  // mapping stays fixed regardless of where the person stands.
+  calibOffset = [0.5, 0.5];
+
+  calibrated = true;
+  const el = $('sCalib');
+  if (el) {
+    el.textContent = calibScale.toFixed(3) + '×';
+    el.className = 'good';
+  }
+  return true;
+}
+
+// ---- clock sync -------------------------------------------------------
+// The browser and the host have no shared clock origin. We measure the
+// offset NTP-style and stamp every pose sample into host time, so the
+// server can line poses up against serial timestamps it took itself.
+let clockOffset = 0;      // seconds, host_time = client_time + clockOffset
+let rttMs = 0;
+let synced = false;
+// Spread of the offset estimates from the last handshake round.
+//
+// This is the number that actually matters, and it is NOT the offset.
+//
+// The offset is how far apart the two clocks are -- a phone's system clock
+// can easily run a second or more behind the PC's, and that is fine because
+// the offset is exactly what we subtract. Looking at it and concluding
+// "the sync is broken" is the wrong read: a laptop on the same machine
+// shows ~20 ms while a phone on the same network shows ~1300 ms, and both
+// are perfectly healthy.
+//
+// What matters is how much the estimate MOVES between rounds: each
+// round-trip has a different latency, and a symmetric-path assumption
+// turns that latency asymmetry into an offset error. The spread across the
+// 5 probes bounds that error, so it is the residual that survives the
+// correction -- the part of the misalignment that is left over.
+let offsetSpreadMs = 0;
+
+async function syncOnce() {
+  const t0 = performance.timeOrigin + performance.now();
+  const r = await fetch('/api/sync', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({client_time: t0 / 1000}),
+  });
+  const d = await r.json();
+  const t1 = performance.timeOrigin + performance.now();
+  rttMs = t1 - t0;
+  // assume symmetric path: the server stamped halfway through
+  const mid = (t0 + t1) / 2 / 1000;
+  return d.server_time - mid;
+}
+
+async function sync() {
+  const offs = [];
+  const rtts = [];
+  for (let i = 0; i < 5; i++) {
+    try { offs.push(await syncOnce()); } catch (e) { /* retry */ }
+    await new Promise(r => setTimeout(r, 60));
+  }
+  if (!offs.length) { $('sClock').textContent = '同步失败'; return; }
+  offs.sort((a, b) => a - b);
+  clockOffset = offs[Math.floor(offs.length / 2)];
+
+  // Residual = how far the individual estimates sit from the median we
+  // applied. Half the spread, because the median can sit anywhere inside
+  // the band, so the worst-case error is bounded by half the spread.
+  const spread = (offs[offs.length - 1] - offs[0]) * 1000;
+  offsetSpreadMs = spread / 2;
+
+  synced = true;
+  const ms = clockOffset * 1000;
+  $('sClock').textContent =
+    (ms >= 0 ? '+' : '') + ms.toFixed(1) + ' ms';
+  $('sClock').className = '';
+
+  const el = $('sSkew');
+  if (el) {
+    el.textContent = '±' + offsetSpreadMs.toFixed(1) + ' ms';
+    // Under 20 ms the pose labels land within a fraction of a frame of the
+    // right CSI sample. Beyond ~50 ms a whole action cycle starts to slip.
+    el.className = offsetSpreadMs < 20 ? 'good'
+                 : (offsetSpreadMs < 50 ? '' : 'warn');
+  }
+}
+
+// ---- mediapipe --------------------------------------------------------
+let landmarker = null;
+let video = null;
+let running = false;
+let recording = false;
+let recStart = 0;
+let pending = [];         // pose samples awaiting upload
+let sampleCount = 0;
+
+// MediaPipe 资源来源。jsdelivr 在部分网络下不可达 (TLS 握手失败),
+// 所以按顺序尝试, 第一个可用的生效。可用 ?cdn=<n> 强制指定:
+//   ?cdn=0 jsdelivr / ?cdn=1 unpkg / ?cdn=2 本地 vendor
+const CDN_BASES = [
+  "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14",
+  "https://unpkg.com/@mediapipe/tasks-vision@0.10.14",
+  "./vendor/tasks-vision",          // 离线镜像: 见 README §离线部署
+];
+const CDN_LABELS = ["jsdelivr", "unpkg", "本地 vendor"];
+let cdnIndex = 0;
+{
+  const q = new URLSearchParams(location.search).get("cdn");
+  if (q !== null && /^\d+$/.test(q)) cdnIndex = Math.min(Number(q), CDN_BASES.length - 1);
+}
+
+async function initPose() {
+  const order = cdnIndex === 0 ? [0, 1, 2] : [cdnIndex, ...CDN_BASES.map((_, i) => i).filter(i => i !== cdnIndex)];
+  let lastErr = null;
+  for (const i of order) {
+    const base = CDN_BASES[i];
+    try {
+      $('camMsg').textContent = '正在加载姿态模型（' + CDN_LABELS[i] + '）…';
+      if (!FilesetResolver || !PoseLandmarker) {
+        const mod = await import(/* @vite-ignore */ base);
+        FilesetResolver = mod.FilesetResolver;
+        PoseLandmarker = mod.PoseLandmarker;
+      }
+      const fileset = await FilesetResolver.forVisionTasks(base + "/wasm");
+      // GPU delegate first, CPU as fallback.
+      //
+      // The GPU delegate is much faster but is not universally available: on
+      // some phones the WebGL context cannot be created (iOS Safari in
+      // particular), and createFromOptions then throws instead of falling
+      // back on its own. Since phone capture is a supported path, retry with
+      // CPU rather than failing the whole session.
+      let created = false;
+      for (const delegate of ["GPU", "CPU"]) {
+        try {
+          landmarker = await PoseLandmarker.createFromOptions(fileset, {
+            baseOptions: {modelAssetPath: MODEL_URL, delegate: delegate},
+            runningMode: "VIDEO",
+            numPoses: 1,
+            minPoseDetectionConfidence: 0.5,
+            minPosePresenceConfidence: 0.5,
+            minTrackingConfidence: 0.5,
+          });
+          created = true;
+          if (delegate === "CPU") {
+            console.warn("GPU delegate 不可用，已回退到 CPU（帧率会低一些）");
+          }
+          break;
+        } catch (e) {
+          console.warn("delegate", delegate, "失败:", e);
+          lastErr = e;
+        }
+      }
+      if (!created) throw lastErr || new Error("姿态模型初始化失败");
+      cdnIndex = i;
+      return;
+    } catch (e) {
+      lastErr = e;
+      console.warn("CDN 不可用:", CDN_LABELS[i], e);
+    }
+  }
+  throw lastErr || new Error("所有 CDN 均不可达");
+}
+
+async function startCamera() {
+  $('camMsg').textContent = '正在加载模型…';
+  try {
+    if (!landmarker) await initPose();
+  } catch (e) {
+    $('camMsg').innerHTML =
+      '<span class="warn">姿态模型加载失败</span>：' + (e && e.message ? e.message : e) +
+      '<br>所有 CDN 都不可达。可用 <b>?cdn=1</b> (unpkg) 或 <b>?cdn=2</b> (本地 vendor) 换源后刷新。';
+    return;
+  }
+
+  try {
+    // Rear camera, higher resolution.
+    //
+    // `facingMode: 'environment'` matters on phones: iOS Safari defaults to
+    // the FRONT camera, and the front camera has a much narrower field of
+    // view and lower resolution, so a standing person does not fit in frame
+    // and the ankles get cut off. The rear camera is what a mounted phone
+    // should use.
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: {
+        width: {ideal: 1920},
+        height: {ideal: 1080},
+        facingMode: {ideal: 'environment'},
+      },
+      audio: false,
+    });
+    video = $('vid');
+    video.srcObject = stream;
+    await video.play();
+  } catch (e) {
+    $('camMsg').innerHTML =
+      '<span class="warn">摄像头打不开</span>：' + e.message +
+      '<br>如果是远程访问，必须用 https，且首次要接受证书警告。' +
+      '<br>手机浏览器可能默认用了前置摄像头，可在系统设置里改，或用笔记本摄像头。';
+    return;
+  }
+
+  $('ph').style.display = 'none';
+  video.style.display = 'block';
+  $('sCam').textContent = '已开启';
+  $('sCam').className = 'good';
+  $('camBtn').disabled = true;
+  $('recBtn').disabled = false;
+  $('camMsg').textContent = '';
+
+  // Wait for the real video dimensions before the first layout.
+  //
+  // `videoWidth`/`videoHeight` are 0 until the browser has decoded the first
+  // frame, and on a phone that can take a moment (the camera has to spin up
+  // and the first frame is often a low-res placeholder). The overlay layout
+  // needs those numbers, and the calibration needs them too, so start the
+  // render loop only once they are known.
+  if (!video.videoWidth) {
+    await new Promise((resolve) => {
+      const onMeta = () => {
+        video.removeEventListener('loadedmetadata', onMeta);
+        resolve();
+      };
+      video.addEventListener('loadedmetadata', onMeta);
+      setTimeout(resolve, 3000);   // never hang on a camera that never reports
+    });
+  }
+  layoutOverlay();
+
+  await sync();
+  setInterval(sync, 10000);   // clocks drift; re-measure
+  running = true;
+  requestAnimationFrame(loop);
+}
+
+function loop() {
+  if (!running) return;
+  const v = $('vid');
+  if (v.readyState >= 2) {
+    const ts = performance.now();
+    let res = null;
+    try { res = landmarker.detectForVideo(v, ts); } catch (e) {}
+    if (res && res.landmarks && res.landmarks.length) {
+      const lm = res.landmarks[0];
+      const raw = toBody25Raw(lm, v.videoWidth, v.videoHeight);
+      // Calibrate continuously while idle, then freeze once recording starts.
+      //
+      // Calibrating from the first 30 frames was wrong: a real capture had the
+      // subject near the camera at the start, so the torso median was too
+      // large, the scale came out 2x small, and the saved torso sat at 0.103
+      // instead of 0.218. Keeping a rolling median over idle time fixes that,
+      // and freezing during recording means already-stamped poses are never
+      // retransformed under a changed scale.
+      if (!recording) {
+        calibrate(raw);
+      } else if (!calibrated) {
+        calibrate(raw);
+      }
+      const kp = applyCalib(raw);
+      noteVisibility(kp);
+
+      $('sPose').textContent = '正常';
+      draw(kp, v.videoWidth, v.videoHeight);
+      if (recording && synced) {
+        if (!calibrated) {
+          $('msg').innerHTML =
+            '<span class="warn">还在标定</span> — 站稳一两秒，让系统测出躯干尺度';
+          requestAnimationFrame(loop);
+          return;
+        }
+        // stamp at the moment of inference, in host time
+        const tHost = (performance.timeOrigin + performance.now()) / 1000
+                      + clockOffset;
+        pending.push({
+          t: tHost,
+          kp: kp.map(p => [p[0], p[1]]),
+          vis: kp.map(p => p[2]),
+        });
+        sampleCount++;
+        $('sSamples').textContent = sampleCount;
+      }
+    } else {
+      $('sPose').textContent = '未检测到人';
+      clearOverlay();
+    }
+  }
+  requestAnimationFrame(loop);
+}
+
+// ---- overlay ----------------------------------------------------------
+// The overlay canvas must sit exactly on top of the *rendered* video, not
+// merely on top of its container.
+//
+// The video uses `object-fit: contain` inside a fixed 4/3 box, so a 16:9
+// video is letterboxed vertically and a portrait video (which is what a
+// phone produces) is pillarboxed horizontally. A canvas stretched to fill
+// the container therefore draws the skeleton at a different scale and offset
+// from the body it is supposed to be tracing -- on a phone the error is
+// large enough that the skeleton visibly floats off the person.
+//
+// So: compute the contain-fit rect the browser actually gave the video, put
+// the canvas exactly there, and bake the scale into the canvas transform so
+// the drawing code can keep working in video pixels.
+function layoutOverlay() {
+  const v = $('vid'), c = $('overlay'), view = $('view');
+  if (!v.videoWidth || !v.videoHeight) return null;
+  const cw = view.clientWidth, ch = view.clientHeight;
+  if (!cw || !ch) return null;
+
+  // Let the box follow a portrait stream, so a phone held upright is not
+  // squeezed into a letterboxed sliver.
+  const portrait = v.videoHeight > v.videoWidth;
+  view.classList.toggle('portrait', portrait);
+
+  const scale = Math.min(cw / v.videoWidth, ch / v.videoHeight);
+  const dw = v.videoWidth * scale, dh = v.videoHeight * scale;
+  const dx = (cw - dw) / 2, dy = (ch - dh) / 2;
+
+  c.style.left = dx + 'px';
+  c.style.top = dy + 'px';
+  c.style.width = dw + 'px';
+  c.style.height = dh + 'px';
+  c.style.right = 'auto';
+  c.style.bottom = 'auto';
+
+  const dpr = window.devicePixelRatio || 1;
+  c.width = Math.round(dw * dpr);
+  c.height = Math.round(dh * dpr);
+
+  const g = c.getContext('2d');
+  // video pixels -> canvas pixels
+  g.setTransform(dpr * scale, 0, 0, dpr * scale, 0, 0);
+  return g;
+}
+
+function clearOverlay() {
+  const g = layoutOverlay();
+  if (!g) return;
+  const v = $('vid');
+  g.clearRect(0, 0, v.videoWidth, v.videoHeight);
+}
+
+function draw(kp, W, H) {
+  const g = layoutOverlay();
+  if (!g) return;
+  g.clearRect(0, 0, W, H);
+  const long = Math.max(W, H);
+  // Inverse of applyCalib, back into video pixel space for the overlay.
+  const toPx = p => [
+    ((p[0] - TARGET_CENTER) / calibScale + calibOffset[0]) * long,
+    ((p[1] - TARGET_CENTER) / calibScale + calibOffset[1]) * long,
+  ];
+
+  g.strokeStyle = '#1baf7a'; g.lineWidth = 3; g.lineCap = 'round';
+  for (const [a, b] of SKELETON) {
+    if (kp[a][2] < 0.3 || kp[b][2] < 0.3) continue;
+    const [x0, y0] = toPx(kp[a]), [x1, y1] = toPx(kp[b]);
+    g.beginPath(); g.moveTo(x0, y0); g.lineTo(x1, y1); g.stroke();
+  }
+  g.fillStyle = '#eb6834';
+  for (const p of kp) {
+    if (p[2] < 0.3) continue;
+    const [x, y] = toPx(p);
+    g.beginPath(); g.arc(x, y, 4, 0, Math.PI * 2); g.fill();
+  }
+}
+
+// ---- upload -----------------------------------------------------------
+// Batched: at 30 fps one request per frame would flood the server's HTTP
+// thread while its serial threads are decoding 228 frames/s.
+setInterval(async () => {
+  if (!pending.length) return;
+  const batch = pending;
+  pending = [];
+  try {
+    await fetch('/api/pose', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        offset: clockOffset,
+        skew_ms: offsetSpreadMs,
+        samples: batch,
+      }),
+    });
+  } catch (e) { /* dropped; the recording continues */ }
+}, 200);
+
+// ---- controls ---------------------------------------------------------
+$('camBtn').onclick = startCamera;
+
+$('recBtn').onclick = async () => {
+  if (!recording) {
+    if (!synced) { $('msg').textContent = '时钟还没同步好，稍等一下再开始。'; return; }
+    if (!calibrated) { $('msg').textContent = '还在标定，站稳一两秒。'; return; }
+
+    // Refuse to start a recording the model cannot learn from.
+    // A real capture had the camera framing only the upper body: hips, knees
+    // and ankles came back at 1-3% visibility, so 6 of 15 keypoints were
+    // invented and the torso calibration was computed from an invisible hip.
+    // The recording looked fine on screen and was worthless.
+    const cov = bodyCoverage();
+    if (!cov.ok) {
+      $('msg').innerHTML = `<span class="warn">先调整机位</span> — ${cov.why}`;
+      return;
+    }
+
+    sampleCount = 0; $('sSamples').textContent = '0';
+    await fetch('/api/start', {method: 'POST'});
+    recording = true; recStart = performance.now();
+    $('recBtn').textContent = '停止并保存';
+    $('recBtn').classList.add('on');
+    $('resultCard').style.display = 'none';
+    $('msg').textContent = '采集中，保持全身在画面里。';
+  } else {
+    $('recBtn').textContent = '保存中…';
+    $('recBtn').disabled = true;
+    // flush anything still queued before the server closes the span
+    if (pending.length) {
+      const batch = pending; pending = [];
+      try {
+        await fetch('/api/pose', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({
+            offset: clockOffset,
+            skew_ms: offsetSpreadMs,
+            samples: batch,
+          }),
+        });
+      } catch (e) {}
+    }
+    const r = await fetch('/api/stop', {method: 'POST'});
+    const d = await r.json();
+    recording = false;
+    $('recBtn').textContent = '开始采集';
+    $('recBtn').classList.remove('on');
+    $('recBtn').disabled = false;
+    showResult(d);
+  }
+};
+
+function showResult(d) {
+  const card = $('resultCard');
+  const tb = $('result');
+  card.style.display = 'block';
+  if (d.error) {
+    tb.innerHTML = `<tr><td class="err">${d.error}</td></tr>`;
+    return;
+  }
+  const rows = [
+    ['文件', d.saved.split('/').pop()],
+    ['CSI 帧', d.csi_frames],
+    ['时长', d.duration.toFixed(1) + ' s'],
+    ['平均帧率', d.fps.toFixed(1) + ' fps'],
+    ['姿态采样', d.pose_samples],
+    ['丢弃帧', d.dropped_frames],
+    ['上身可见度', (d.vis_upper * 100).toFixed(1) + ' %'],
+    ['腿部可见度', (d.vis_legs * 100).toFixed(1) + ' %'],
+    ['躯干尺度中位', d.torso_median.toFixed(3)],
+    ['时钟偏移', (d.clock_offset_ms >= 0 ? '+' : '') + d.clock_offset_ms.toFixed(1) + ' ms'],
+    ['对齐残差', '±' + d.clock_skew_ms.toFixed(1) + ' ms'],
+  ];
+  tb.innerHTML = rows.map(([k, v]) =>
+    `<tr><td>${k}</td><td class="num">${v}</td></tr>`).join('');
+
+  if (d.warnings && d.warnings.length) {
+    tb.innerHTML += d.warnings.map(w =>
+      `<tr><td colspan="2" class="err">⚠ ${w}</td></tr>`).join('');
+  }
+}
+
+// ---- live status ------------------------------------------------------
+function cssv(v) {
+  return getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+}
+
+function drawTrace(vals) {
+  const c = $('trace'), dpr = devicePixelRatio || 1;
+  const r = c.getBoundingClientRect();
+  const w = Math.max(1, Math.round(r.width)), h = 120;
+  if (c.width !== w * dpr || c.height !== h * dpr) {
+    c.width = w * dpr; c.height = h * dpr;
+  }
+  const g = c.getContext('2d');
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, w, h);
+  if (!vals || vals.length < 2) return;
+
+  const max = Math.max(1e-6, ...vals);
+  g.strokeStyle = cssv('--orange'); g.lineWidth = 2; g.lineJoin = 'round';
+  g.beginPath();
+  vals.forEach((v, i) => {
+    const x = (i / (vals.length - 1)) * w;
+    const y = h - (v / max) * (h - 12) - 6;
+    i ? g.lineTo(x, y) : g.moveTo(x, y);
+  });
+  g.stroke();
+
+  g.fillStyle = cssv('--muted');
+  g.font = '10px -apple-system,sans-serif';
+  g.textAlign = 'left'; g.textBaseline = 'top';
+  g.fillText('max ' + max.toFixed(2), 4, 4);
+}
+
+async function poll() {
+  try {
+    const d = await (await fetch('/api/state')).json();
+
+    if (d.boards && d.boards.length) {
+      $('boards').innerHTML = d.boards.map(b => {
+        let st;
+        if (!b.ok) {
+          st = `<span class="err">${b.err || '错误'}</span>`;
+        } else if (!b.alive) {
+          st = '<span class="warn">等待数据…</span>';
+        } else {
+          st = '<span class="good">正常</span>';
+        }
+        return `<tr><td>${b.port}</td><td>${st}</td>
+          <td class="num">${b.fps}</td>
+          <td class="num">${b.rssi}</td>
+          <td class="num">${b.frames}</td></tr>`;
+      }).join('');
+    }
+
+    drawTrace(d.trace);
+
+    if (recording) {
+      $('sElapsed').textContent = ((performance.now() - recStart) / 1000).toFixed(1) + ' s';
+    }
+
+    // Framing readout: the leg number is the one that silently ruins data.
+    if (running) {
+      const upper = [1,2,3,5,6,8].map(i => visRoll[i]);
+      const lower = LEG_KP.map(i => visRoll[i]);
+      const mu = upper.reduce((a,b)=>a+b,0)/upper.length;
+      const ml = lower.reduce((a,b)=>a+b,0)/lower.length;
+      const eu = $('sVisUp'), el = $('sVisDown');
+      eu.textContent = (mu*100).toFixed(0) + ' %';
+      eu.className = mu > 0.6 ? 'good' : '';
+      el.textContent = (ml*100).toFixed(0) + ' %';
+      el.className = ml > 0.4 ? 'good' : 'warn';
+    }
+
+    // Signal-response guidance.
+    //
+    // The old rule compared the recent MEDIAN against an older median and
+    // flagged "signal barely changes" below a 1.2 ratio. That misled: the
+    // baseline itself jitters (measured 1.0-1.4 across segments), so a brief
+    // gesture barely moves the ratio, and the median hides exactly the short
+    // spikes that carry the motion. Measured on real data, a segment with a
+    // clear response (p90 2.6 vs baseline p90 1.9) still scored "unchanged".
+    //
+    // Now: use p90 over a short recent window (a gesture is a spike, not a
+    // shift in the median), and compare against an absolute floor derived
+    // from the measured resting baseline rather than a ratio alone.
+    const t = d.trace;
+    if (t && t.length > 40) {
+      const pct = (arr, p) => {
+        const s = [...arr].sort((a, b) => a - b);
+        return s[Math.min(s.length - 1, Math.floor(s.length * p))];
+      };
+      const recent = t.slice(-20);
+      const older = t.slice(-120, -40);
+      const rp = pct(recent, 0.9);
+      const op = older.length ? pct(older, 0.9) : rp;
+      const rm = recent.reduce((a, b) => a + b, 0) / recent.length;
+      const om = older.length ? older.reduce((a, b) => a + b, 0) / older.length : rm;
+      const m = $('msg');
+
+      if (recording) {
+        // absolute floor: resting energy measured on this rig sits near 1.0
+        const REST = 1.2;
+        const RESPONSE = 1.6;      // p90 clearly above rest
+        if (op > REST * 0.5 && rp > RESPONSE && rp / op > 1.35) {
+          m.innerHTML = '<b class="good">信号有明显响应</b> — 当前站位可用';
+        } else if (op > REST * 0.5 && rp < REST * 1.3 && rm / om < 1.15) {
+          m.innerHTML = '<span class="warn">信号几乎不变</span> — ' +
+            '你不在信号路径上，或动作幅度太小。站到板与路由器之间再试。';
+        } else {
+          m.textContent =
+            `运动能量：峰值 ${rp.toFixed(2)} / 基线 ${op.toFixed(2)}` +
+            `（均值 ${rm.toFixed(2)} / ${om.toFixed(2)}）`;
+        }
+      }
+    }
+  } catch (e) { /* server not up yet */ }
+}
+
+setInterval(poll, 400);
+poll();
+</script>
+</body>
+</html>

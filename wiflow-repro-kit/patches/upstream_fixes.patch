@@ -1,0 +1,212 @@
+diff -ru a/models/__init__.py b/models/__init__.py
+--- a/models/__init__.py	2026-10-22 09:15:36.508517849 +0800
++++ b/models/__init__.py	2026-10-18 17:44:18.099984811 +0800
+@@ -4,14 +4,12 @@
+ 
+ from .pose_model import WiFlowPoseModel
+ from .attention import AxialAttention, DualAxialAttention
+-from .tcn import TemporalConvNet
+ from .convnet import AsymmetricConvBlock, ConvBlock1
+ 
+ __all__ = [
+     'WiFlowPoseModel',
+     'AxialAttention',
+     'DualAxialAttention',
+-    'TemporalConvNet',
+     'AsymmetricConvBlock',
+     'ConvBlock1',
+ ]
+diff -ru a/run.py b/run.py
+--- a/run.py	2026-10-22 09:15:36.564140188 +0800
++++ b/run.py	2026-10-27 23:12:30.361574286 +0800
+@@ -26,7 +26,7 @@
+     torch.backends.cudnn.benchmark = False
+ 
+ def main():
+-    output_dir = "test"
++    default_output_dir = "test"
+ 
+     # 解析命令行参数
+     parser = argparse.ArgumentParser(description='WiFi Pose Estimation Training')
+@@ -34,11 +34,12 @@
+     parser.add_argument('--batch_size', type=int, default=64, help='Batch size')
+     parser.add_argument('--epochs', type=int, default=50, help='Number of epochs')
+     parser.add_argument('--lr', type=float, default=1e-4, help='Learning rate')
+-    parser.add_argument('--output_dir', type=str, default=output_dir, help='Output directory')
++    parser.add_argument('--output_dir', type=str, default=default_output_dir, help='Output directory')
+     parser.add_argument('--use_augmentation', action='store_true', default=False, help='Use data augmentation')
+     parser.add_argument('--data_dir', type=str, default='preprocessed_csi_data',
+                         help='Data directory')
+     args = parser.parse_args()
++    output_dir = args.output_dir  # 修复: 尊重 --output_dir (原为硬编码 "test")
+ 
+     # 创建配置
+     config = Config()
+@@ -66,7 +67,7 @@
+     keypoint_scale = 1000.0
+ 
+     # 预处理数据目录
+-    preprocessed_dir = "../preprocessed_csi_data" # 数据路径
++    preprocessed_dir = args.data_dir  # 修复: 尊重 --data_dir (原为硬编码 ../)
+ 
+     # 检查预处理数据是否存在
+     if not os.path.exists(preprocessed_dir) or not os.path.exists(os.path.join(preprocessed_dir, "csi_windows.npy")):
+diff -ru a/train.py b/train.py
+--- a/train.py	2026-10-22 09:15:36.564140188 +0800
++++ b/train.py	2026-10-18 18:15:14.425855959 +0800
+@@ -18,7 +18,12 @@
+ from models.pose_model import WiFlowPoseModel
+ from losses.pose_loss import PoseLoss
+ from utils.metrics import calculate_pck, calculate_mpjpe
+-from visualization import create_side_by_side_video_opencv, save_all_predictions, calculate_keypoint_errors
++
++# ====== 补丁: 数据增强函数导入 (原缺失, --use_augmentation 会 NameError) ======
++from utils.augmentation import time_masking, add_noise, random_scaling
++from visualization.pose_viz import SKELETON_CONNECTIONS
++# ====== 补丁结束 ======
++from visualization import create_side_by_side_video_opencv, save_all_predictions, calculate_keypoint_errors, plot_training_history
+ 
+ def get_gpu_memory_map():
+     """获取所有GPU的显存信息"""
+@@ -192,12 +197,23 @@
+                     if torch.rand(1).item() < 0.5:
+                         batch_x = random_scaling(batch_x, scale_range=(0.9, 1.1))
+ 
++                # 修复#3: 数据守卫 — 损坏窗口 (NaN/Inf) 会毒化 fp16 BatchNorm
++                if not torch.isfinite(batch_x).all():
++                    n_bad = (~torch.isfinite(batch_x)).sum().item()
++                    print(f"批次 {batch_idx}: CSI 含 {n_bad} 个非有限值, 跳过")
++                    continue
++
+                 # 使用混合精度训练
+                 with autocast():
+                     outputs = model(batch_x)
+                     loss, loss_dict = criterion(outputs, batch_y)
+                     loss = loss / gradient_accumulation_steps
+ 
++                if not torch.isfinite(loss):
++                    print(f"批次 {batch_idx}: 损失非有限 ({loss.item()}), 跳过")
++                    optimizer.zero_grad(set_to_none=True)
++                    continue
++
+                 # 反向传播
+                 scaler.scale(loss).backward()
+ 
+@@ -577,4 +593,60 @@
+         'pck30': test_pck30,
+         'pck40': test_pck40,
+         'pck50': test_pck50
+-    }
+\ No newline at end of file
++    }
++
++
++# ====== 补丁: 补上主仓库缺失的姿态动画函数 ======
++# 原 train.py:548/559 调用 create_pose_animation_opencv 但从未定义 (仅 baseline 副本有)
++def create_pose_animation_opencv(keypoints, output_file="pose_animation.mp4",
++                                 fps=30, keypoint_scale=None, show_labels=True):
++    """把 (N,15,2) 关键点序列渲染成 mp4 动画."""
++    import matplotlib
++    matplotlib.use("Agg")
++    import matplotlib.pyplot as plt
++    from matplotlib.backends.backend_agg import FigureCanvasAgg as FigureCanvas
++
++    kp = np.asarray(keypoints, dtype=np.float64).reshape(-1, 15, 2)
++    if keypoint_scale:
++        kp = kp * keypoint_scale
++    n = len(kp)
++    if n == 0:
++        print("无关键点可渲染")
++        return None
++
++    # 固定画布范围, 避免逐帧抖动
++    pad = 0.15
++    lo = kp.reshape(-1, 2).min(axis=0)
++    hi = kp.reshape(-1, 2).max(axis=0)
++    span = np.maximum(hi - lo, 1e-6)
++    lo, hi = lo - pad * span, hi + pad * span
++
++    fig = plt.figure(figsize=(4, 3.2), dpi=100)
++    canvas = FigureCanvas(fig)
++    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
++    writer = cv2.VideoWriter(output_file, fourcc, fps, (400, 320))
++
++    for i in range(n):
++        fig.clf()
++        ax = fig.add_subplot(111)
++        frame = kp[i]
++        for a, b in SKELETON_CONNECTIONS:
++            ax.plot([frame[a, 0], frame[b, 0]], [frame[a, 1], frame[b, 1]],
++                    color="tab:blue", linewidth=2)
++        ax.scatter(frame[:, 0], frame[:, 1], c="tab:red", s=18, zorder=3)
++        if show_labels:
++            for j, (x, y) in enumerate(frame):
++                ax.text(x, y, str(j), fontsize=5, color="gray")
++        ax.set_xlim(lo[0], hi[0])
++        ax.set_ylim(hi[1], lo[1])   # 图像坐标系 y 向下
++        ax.set_aspect("equal")
++        ax.axis("off")
++        canvas.draw()
++        img = np.asarray(canvas.buffer_rgba())[:, :, :3]
++        writer.write(cv2.cvtColor(img, cv2.COLOR_RGB2BGR))
++
++    writer.release()
++    plt.close(fig)
++    print(f"已生成动画: {output_file} ({n} 帧)")
++    return output_file
++# ====== 补丁结束 ======
+diff -ru a/visualization/pose_viz.py b/visualization/pose_viz.py
+--- a/visualization/pose_viz.py	2026-10-22 09:15:36.565459965 +0800
++++ b/visualization/pose_viz.py	2026-10-18 18:01:07.461328311 +0800
+@@ -10,6 +10,51 @@
+ import cv2
+ from tqdm import tqdm
+ 
++# ====== 补丁: 补上缺失的模块级常量 ======
++# BODY_25 前 15 个关键点, 与 baseline/WiSPPN/wisppn.py:480 一致
++KEYPOINT_NAMES = {
++    0: "Nose", 1: "Neck", 2: "RShoulder", 3: "RElbow", 4: "RWrist",
++    5: "LShoulder", 6: "LElbow", 7: "LWrist", 8: "MidHip",
++    9: "RHip", 10: "RKnee", 11: "RAnkle",
++    12: "LHip", 13: "LKnee", 14: "LAnkle",
++}
++
++# 部位分组, 按 config.py:30-34 的骨架连接推导
++KEYPOINT_GROUPS = {
++    "head": [0],
++    "torso": [1, 8],
++    "right_arm": [2, 3, 4],
++    "left_arm": [5, 6, 7],
++    "right_leg": [9, 10, 11],
++    "left_leg": [12, 13, 14],
++}
++# ====== 补丁结束 ======
++
++# ====== 补丁: 骨架绘制常量 (原缺失) ======
++# 连接关系取自 config.py:30-34 (BODY_25 前 15 个关键点的编号)
++SKELETON_CONNECTIONS = [
++    (0, 1), (1, 8), (1, 2), (2, 3), (3, 4),
++    (1, 5), (5, 6), (6, 7), (8, 9), (8, 12),
++    (9, 10), (10, 11), (12, 13), (13, 14),
++]
++
++BODY_PART_COLORS = {
++    "head": "#e41a1c",
++    "torso": "#377eb8",
++    "right_arm": "#4daf4a",
++    "left_arm": "#984ea3",
++    "right_leg": "#ff7f00",
++    "left_leg": "#a65628",
++}
++
++CONNECTION_COLORS = {}
++for _a, _b in SKELETON_CONNECTIONS:
++    for _part, _ids in KEYPOINT_GROUPS.items():
++        if _a in _ids or _b in _ids:
++            CONNECTION_COLORS[(_a, _b)] = BODY_PART_COLORS[_part]
++            break
++# ====== 补丁结束 ======
++
+ def create_side_by_side_video_opencv(true_keypoints, pred_keypoints, output_file="comparison.mp4",
+                                      keypoint_scale=1.0, fps=30):
+     """创建对比视频"""
